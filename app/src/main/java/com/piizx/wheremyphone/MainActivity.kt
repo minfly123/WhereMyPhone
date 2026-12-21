@@ -45,11 +45,14 @@ class MainActivity : ComponentActivity() {
     private var pendingStart = false
     private var flashAllowed = true
     private var wakeName = "Redmi Dimzz"
+    private var pendingResult: ((Boolean) -> Unit)? = null
 
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         val mic = result[Manifest.permission.RECORD_AUDIO] == true
         val camera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        if (pendingStart && mic) startFinder(camera && flashAllowed)
+        if (pendingStart && mic) { startFinder(camera && flashAllowed); pendingResult?.invoke(true) }
+        else if (pendingStart) pendingResult?.invoke(false)
+        pendingResult = null
         pendingStart = false
     }
 
@@ -72,7 +75,7 @@ class MainActivity : ComponentActivity() {
                         flashAllowed = flash
                         prefs.edit().putString("wake_name", wakeName).putBoolean("flash_enabled", flash).apply()
                     },
-                    onToggle = { enabled -> if (enabled) requestAndStart() else stopFinder() },
+                    onToggle = { enabled, report -> if (enabled) requestAndStart(report) else { stopFinder(); report(false) } },
                     onFullScreenPermission = { requestFullScreenPermission() },
                     onAboutLink = { url -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
                 )
@@ -95,14 +98,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestAndStart() {
+    private fun requestAndStart(report: (Boolean) -> Unit) {
         val needed = buildList {
             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) add(Manifest.permission.RECORD_AUDIO)
             if (flashAllowed && ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) add(Manifest.permission.CAMERA)
             if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) add(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (needed.isEmpty()) startFinder(flashAllowed) else {
+        if (needed.isEmpty()) { startFinder(flashAllowed); report(true) } else {
             pendingStart = true
+            pendingResult = report
             permissionLauncher.launch(needed.toTypedArray())
         }
     }
@@ -121,7 +125,7 @@ private fun FinderScreen(
     initialFlash: Boolean,
     fullScreenAllowed: Boolean,
     onSave: (String, Boolean) -> Unit,
-    onToggle: (Boolean) -> Unit,
+    onToggle: (Boolean, (Boolean) -> Unit) -> Unit,
     onFullScreenPermission: () -> Unit,
     onAboutLink: (String) -> Unit
 ) {
@@ -176,8 +180,8 @@ private fun FinderScreen(
                         .background(Brush.verticalGradient(if (active) listOf(Color(0xFF39E5AD), Color(0xFF087B63)) else listOf(Color(0xFFFF647C), Color(0xFFB92F53))), CircleShape)
                         .clickable {
                             if (!active) onSave(deviceName, flash)
-                            active = !active
-                            onToggle(active)
+                            if (active) onToggle(false) { active = false }
+                            else { onSave(deviceName, flash); onToggle(true) { started -> active = started } }
                         },
                     contentAlignment = Alignment.Center
                 ) {
