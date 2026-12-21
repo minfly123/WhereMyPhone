@@ -4,16 +4,8 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraManager
-import android.media.AudioFormat
-import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.MediaRecorder
-import android.media.ToneGenerator
-import android.os.Build
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
-import android.os.Process
+import android.media.*
+import android.os.*
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -32,35 +24,40 @@ class FinderService : Service() {
     private var speech: SpeechRecognizer? = null
     private var wakeName = "HP saya"
     private val handler = Handler(Looper.getMainLooper())
+    private val clapTimes = ArrayDeque<Long>()
+    private val soundLoop = object : Runnable {
+        override fun run() {
+            if (!alarm || !running) return
+            try { tone?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 950) } catch (_: Exception) { }
+            handler.postDelayed(this, 1250)
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "STOP_ALARM") { stopAlarm(); return START_STICKY }
-        if (intent?.action == "STOP_SERVICE") { stopSelf(); return START_NOT_STICKY }
+        when (intent?.action) {
+            "STOP_ALARM" -> { stopAlarm(); return START_STICKY }
+            "STOP_SERVICE" -> { stopSelf(); return START_NOT_STICKY }
+        }
         flashEnabled = intent?.getBooleanExtra("flash", true) ?: flashEnabled
         wakeName = intent?.getStringExtra("wake_name")?.trim()?.takeIf { it.isNotEmpty() } ?: wakeName
-        createChannel()
-        val stopIntent = PendingIntent.getService(this, 7, Intent(this, FinderService::class.java).setAction("STOP_SERVICE"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        createChannels()
+        val stop = PendingIntent.getService(this, 7, Intent(this, FinderService::class.java).setAction("STOP_SERVICE"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = NotificationCompat.Builder(this, "finder_active")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle("Where my phone? aktif")
-            .setContentText("Mendengarkan tepukan dan nama HP: $wakeName")
-            .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "Matikan pencarian", stopIntent)
-            .build()
+            .setContentText("Siaga: tepuk tangan dan nama $wakeName")
+            .setOngoing(true).setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .addAction(android.R.drawable.ic_media_pause, "Matikan", stop).build()
         startForeground(41, notification)
-        if (!running) {
-            running = true
-            startClapDetector()
-            startVoiceRecognition()
-        }
+        if (!running) { running = true; startClapDetector(); startVoiceRecognition() }
         return START_STICKY
     }
 
-    private fun createChannel() {
+    private fun createChannels() {
         if (Build.VERSION.SDK_INT >= 26) {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel("finder_active", "Pencarian HP", NotificationManager.IMPORTANCE_LOW))
-            manager.createNotificationChannel(NotificationChannel("finder_alarm", "Alarm pencarian", NotificationManager.IMPORTANCE_HIGH).apply {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(NotificationChannel("finder_active", "Pencarian HP", NotificationManager.IMPORTANCE_LOW))
+            nm.createNotificationChannel(NotificationChannel("finder_alarm_v2", "Alarm pencarian", NotificationManager.IMPORTANCE_HIGH).apply {
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 setSound(null, null)
                 enableVibration(true)
@@ -68,31 +65,46 @@ class FinderService : Service() {
         }
     }
 
+    // Three distinct sharp transients are required; a single drop/impact cannot trigger.
     private fun startClapDetector() {
-        val sampleRate = 16000
-        val min = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        if (min <= 0) return
+        val rate = 16000
+        val minBytes = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBytes <= 0) return
         try {
-            recorder = AudioRecord(MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, min * 2)
+            recorder = AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(minBytes * 2, 4096))
             if (recorder?.state != AudioRecord.STATE_INITIALIZED) return
             recorder?.startRecording()
-        } catch (_: SecurityException) { return }
+        } catch (_: Exception) { return }
         thread(name = "clap-detector") {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            val buffer = ShortArray(min / 2)
-            var lastClap = 0L
-            var ambient = 0.0
+            val buffer = ShortArray(1024)
+            var ambient = 700.0
+            var last = 0L
             while (running) {
-                val count = try { recorder?.read(buffer, 0, buffer.size) ?: -1 } catch (_: Exception) { -1 }
-                if (count > 0) {
-                    var sum = 0.0
-                    for (i in 0 until count) { val v = buffer[i].toDouble(); sum += v * v }
-                    val rms = sqrt(sum / count)
-                    ambient = ambient * .94 + rms * .06
-                    val now = System.currentTimeMillis()
-                    if (!alarm && rms > maxOf(2100.0, ambient * 3.2) && now - lastClap > 1100) {
-                        lastClap = now
-                        triggerAlarm("Tepukan terdeteksi")
+                val n = try { recorder?.read(buffer, 0, buffer.size) ?: -1 } catch (_: Exception) { -1 }
+                if (n <= 0 || alarm) continue
+                var sum = 0.0
+                var peak = 0
+                for (i in 0 until n) {
+                    val sample = buffer[i].toInt()
+                    peak = maxOf(peak, kotlin.math.abs(sample))
+                    sum += sample.toDouble() * sample
+                }
+                val rms = sqrt(sum / n)
+                ambient = ambient * .985 + rms * .015
+                val now = System.currentTimeMillis()
+                val transient = peak >= 10500 && rms >= maxOf(1700.0, ambient * 2.7) && peak / maxOf(1.0, rms) >= 3.0
+                if (transient && now - last > 170) {
+                    last = now
+                    clapTimes.addLast(now)
+                    while (clapTimes.isNotEmpty() && now - clapTimes.first() > 1700) clapTimes.removeFirst()
+                    if (clapTimes.size >= 3) {
+                        val times = clapTimes.toList()
+                        val gaps = times.zipWithNext { a, b -> b - a }.takeLast(2)
+                        if (gaps.all { it in 180..700 }) {
+                            clapTimes.clear()
+                            triggerAlarm("Tiga tepukan terdeteksi")
+                        }
                     }
                 }
             }
@@ -105,88 +117,97 @@ class FinderService : Service() {
             speech = if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
                 SpeechRecognizer.createOnDeviceSpeechRecognizer(this) else SpeechRecognizer.createSpeechRecognizer(this)
             speech?.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: android.os.Bundle?) {}
+                override fun onReadyForSpeech(params: Bundle?) {}
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() { scheduleRecognition() }
-                override fun onError(error: Int) { scheduleRecognition() }
-                override fun onResults(results: android.os.Bundle?) { inspectSpeech(results); scheduleRecognition() }
-                override fun onPartialResults(partialResults: android.os.Bundle?) { inspectSpeech(partialResults) }
-                override fun onEvent(eventType: Int, params: android.os.Bundle?) {}
+                override fun onEndOfSpeech() { scheduleRecognition(500) }
+                override fun onError(error: Int) { scheduleRecognition(1200) }
+                override fun onResults(results: Bundle?) { inspectSpeech(results); scheduleRecognition(600) }
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
             })
-            scheduleRecognition(250)
+            scheduleRecognition(500)
         } catch (_: Exception) { speech = null }
     }
 
-    private fun scheduleRecognition(delay: Long = 700) {
+    private fun scheduleRecognition(delay: Long) {
         handler.postDelayed({
             if (!running || alarm) return@postDelayed
             try {
-                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                     putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
-                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
                     putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 }
-                speech?.startListening(intent)
+                speech?.startListening(request)
             } catch (_: Exception) { scheduleRecognition(1800) }
         }, delay)
     }
 
-    private fun inspectSpeech(bundle: android.os.Bundle?) {
+    private fun normalize(s: String) = s.lowercase(Locale.ROOT)
+        .replace(Regex("[^\\p{L}\\p{N} ]"), " ").trim().replace(Regex("\\s+"), " ")
+
+    private fun inspectSpeech(bundle: Bundle?) {
+        val target = normalize(wakeName)
+        if (target.length < 3) return
         val phrases = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
-        val target = wakeName.lowercase(Locale.ROOT).trim()
-        if (target.length < 2) return
-        if (phrases.any { it.lowercase(Locale.ROOT).contains(target) }) triggerAlarm("Nama HP terdeteksi")
+        val match = phrases.any { phrase ->
+            val heard = normalize(phrase)
+            heard == target || heard.startsWith("$target ") || heard.endsWith(" $target") || heard.contains(" $target ")
+        }
+        if (match) triggerAlarm("Nama panggilan HP terdeteksi")
     }
 
     private fun triggerAlarm(reason: String) {
-        if (alarm) return
+        if (alarm || !running) return
         alarm = true
-        handler.post { try { speech?.cancel() } catch (_: Exception) { } }
-        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        try { audio.setStreamVolume(AudioManager.STREAM_ALARM, audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0) } catch (_: Exception) { }
-        tone = ToneGenerator(AudioManager.STREAM_ALARM, 85).also { it.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 12000) }
-        if (flashEnabled) startFlash()
-        val stopAlarm = PendingIntent.getService(this, 8, Intent(this, FinderService::class.java).setAction("STOP_ALARM"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val openAlarm = PendingIntent.getActivity(this, 9, Intent(this, AlarmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        val notification = NotificationCompat.Builder(this, "finder_alarm")
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle("AKU DI SINI! • $wakeName")
-            .setContentText("$reason — ketuk untuk membuka layar alarm")
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setFullScreenIntent(openAlarm, true)
-            .setContentIntent(openAlarm)
-            .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "HENTIKAN ALARM", stopAlarm)
-            .build()
-        getSystemService(NotificationManager::class.java).notify(42, notification)
-        try { startActivity(Intent(this, AlarmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)) } catch (_: Exception) { }
+        handler.post {
+            try { speech?.cancel() } catch (_: Exception) { }
+            val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            try { audio.setStreamVolume(AudioManager.STREAM_ALARM, audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0) } catch (_: Exception) { }
+            try { tone?.release() } catch (_: Exception) { }
+            tone = try { ToneGenerator(AudioManager.STREAM_ALARM, 100) } catch (_: Exception) { null }
+            soundLoop.run()
+            if (flashEnabled) startFlash()
+            val stop = PendingIntent.getService(this, 8, Intent(this, FinderService::class.java).setAction("STOP_ALARM"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val open = PendingIntent.getActivity(this, 9, Intent(this, AlarmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val notification = NotificationCompat.Builder(this, "finder_alarm_v2")
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setContentTitle("AKU DI SINI! • $wakeName")
+                .setContentText("$reason — bunyi berulang sampai dihentikan")
+                .setPriority(NotificationCompat.PRIORITY_MAX).setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setFullScreenIntent(open, true).setContentIntent(open).setOngoing(true)
+                .addAction(android.R.drawable.ic_media_pause, "SAYA SUDAH MENEMUKANNYA", stop).build()
+            getSystemService(NotificationManager::class.java).notify(42, notification)
+            try { startActivity(Intent(this, AlarmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)) } catch (_: Exception) { }
+        }
     }
 
     private fun startFlash() {
         try {
-            val camera = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            cameraId = camera.cameraIdList.firstOrNull { camera.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
+            val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            cameraId = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true }
             val id = cameraId ?: return
             thread(name = "flash-alert") {
                 var on = false
                 while (alarm && running) {
                     on = !on
-                    try { camera.setTorchMode(id, on) } catch (_: Exception) { }
-                    Thread.sleep(650)
+                    try { manager.setTorchMode(id, on) } catch (_: Exception) { }
+                    Thread.sleep(450)
                 }
-                try { camera.setTorchMode(id, false) } catch (_: Exception) { }
+                try { manager.setTorchMode(id, false) } catch (_: Exception) { }
             }
         } catch (_: Exception) { }
     }
 
     private fun stopAlarm() {
         alarm = false
-        tone?.stopTone(); tone?.release(); tone = null
+        handler.removeCallbacks(soundLoop)
+        try { tone?.stopTone(); tone?.release() } catch (_: Exception) { }
+        tone = null
         cameraId?.let { try { (getSystemService(Context.CAMERA_SERVICE) as CameraManager).setTorchMode(it, false) } catch (_: Exception) { } }
         getSystemService(NotificationManager::class.java).cancel(42)
         handler.post { scheduleRecognition(500) }
@@ -198,9 +219,10 @@ class FinderService : Service() {
         handler.removeCallbacksAndMessages(null)
         try { speech?.cancel(); speech?.destroy() } catch (_: Exception) { }
         speech = null
-        try { recorder?.stop() } catch (_: Exception) { }
-        recorder?.release(); recorder = null
-        tone?.stopTone(); tone?.release(); tone = null
+        try { recorder?.stop(); recorder?.release() } catch (_: Exception) { }
+        recorder = null
+        try { tone?.stopTone(); tone?.release() } catch (_: Exception) { }
+        tone = null
         cameraId?.let { try { (getSystemService(Context.CAMERA_SERVICE) as CameraManager).setTorchMode(it, false) } catch (_: Exception) { } }
         getSystemService(NotificationManager::class.java).cancel(42)
         super.onDestroy()
