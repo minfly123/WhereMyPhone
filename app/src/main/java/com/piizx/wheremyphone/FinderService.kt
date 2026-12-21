@@ -18,20 +18,13 @@ class FinderService : Service() {
     @Volatile private var running = false
     @Volatile private var alarm = false
     private var recorder: AudioRecord? = null
-    private var tone: ToneGenerator? = null
+    private var alarmTrack: AudioTrack? = null
     private var flashEnabled = false
     private var cameraId: String? = null
     private var speech: SpeechRecognizer? = null
     private var wakeName = "HP saya"
     private val handler = Handler(Looper.getMainLooper())
     private val clapTimes = ArrayDeque<Long>()
-    private val soundLoop = object : Runnable {
-        override fun run() {
-            if (!alarm || !running) return
-            try { tone?.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 950) } catch (_: Exception) { }
-            handler.postDelayed(this, 1250)
-        }
-    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -168,9 +161,7 @@ class FinderService : Service() {
             try { speech?.cancel() } catch (_: Exception) { }
             val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             try { audio.setStreamVolume(AudioManager.STREAM_ALARM, audio.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0) } catch (_: Exception) { }
-            try { tone?.release() } catch (_: Exception) { }
-            tone = try { ToneGenerator(AudioManager.STREAM_ALARM, 100) } catch (_: Exception) { null }
-            soundLoop.run()
+            startAlarmSfx()
             if (flashEnabled) startFlash()
             val stop = PendingIntent.getService(this, 8, Intent(this, FinderService::class.java).setAction("STOP_ALARM"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val open = PendingIntent.getActivity(this, 9, Intent(this, AlarmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -184,6 +175,28 @@ class FinderService : Service() {
             getSystemService(NotificationManager::class.java).notify(42, notification)
             try { startActivity(Intent(this, AlarmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)) } catch (_: Exception) { }
         }
+    }
+
+    private fun startAlarmSfx() {
+        try {
+            val sampleRate = 22050
+            val samples = ShortArray(sampleRate * 3)
+            for (i in samples.indices) {
+                val seconds = i.toDouble() / sampleRate
+                val phase = seconds % 1.0
+                val frequency = if (phase < 0.5) 880.0 else 660.0
+                val local = phase % 0.5
+                val envelope = minOf(1.0, local / 0.035, (0.5 - local) / 0.035).coerceAtLeast(0.0)
+                val wave = kotlin.math.sin(2.0 * Math.PI * frequency * seconds)
+                samples[i] = (wave * envelope * 29000.0).toInt().toShort()
+            }
+            val track = AudioTrack(AudioManager.STREAM_ALARM, sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT, samples.size * 2, AudioTrack.MODE_STATIC)
+            track.write(samples, 0, samples.size)
+            track.setLoopPoints(0, samples.size, -1)
+            track.setVolume(1.0f)
+            alarmTrack = track
+            track.play()
+        } catch (_: Exception) { }
     }
 
     private fun startFlash() {
@@ -205,9 +218,8 @@ class FinderService : Service() {
 
     private fun stopAlarm() {
         alarm = false
-        handler.removeCallbacks(soundLoop)
-        try { tone?.stopTone(); tone?.release() } catch (_: Exception) { }
-        tone = null
+        try { alarmTrack?.pause(); alarmTrack?.flush(); alarmTrack?.release() } catch (_: Exception) { }
+        alarmTrack = null
         cameraId?.let { try { (getSystemService(Context.CAMERA_SERVICE) as CameraManager).setTorchMode(it, false) } catch (_: Exception) { } }
         getSystemService(NotificationManager::class.java).cancel(42)
         handler.post { scheduleRecognition(500) }
@@ -221,8 +233,8 @@ class FinderService : Service() {
         speech = null
         try { recorder?.stop(); recorder?.release() } catch (_: Exception) { }
         recorder = null
-        try { tone?.stopTone(); tone?.release() } catch (_: Exception) { }
-        tone = null
+        try { alarmTrack?.pause(); alarmTrack?.flush(); alarmTrack?.release() } catch (_: Exception) { }
+        alarmTrack = null
         cameraId?.let { try { (getSystemService(Context.CAMERA_SERVICE) as CameraManager).setTorchMode(it, false) } catch (_: Exception) { } }
         getSystemService(NotificationManager::class.java).cancel(42)
         super.onDestroy()
